@@ -10,18 +10,29 @@ use crate::{
     process::FfmpegOut,
     temporary::{self, TempKind},
 };
+use anyhow::{Context, ensure};
 use clap::Parser;
 use console::style;
 use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
 use log::info;
 use same_file::is_same_file;
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::fs;
 use tokio_stream::StreamExt;
+
+/// Allowed difference between the input duration & the output duration for `--verify-duration`.
+///
+/// Encoders may round the final frame duration, so an exact match shouldn't be required.
+const VERIFY_DURATION_TOLERANCE: Duration = Duration::from_secs(2);
+
+/// Share of the progress bar taken by `--verify-decode`, as a divisor of the encode
+/// length. Decoding is expected to be faster than encoding, so it gets the last 1/3.
+const VERIFY_BAR_DIVISOR: u64 = 2;
 
 /// Invoke ffmpeg to encode a video or image.
 #[derive(Parser)]
@@ -30,7 +41,7 @@ pub struct Args {
     #[clap(flatten)]
     pub args: args::Encode,
 
-    /// Encoder constant rate factor (1-63). Lower means better quality.
+    /// Encoder constant rate factor (e.g. 1-63 for svt-av1). Lower means better quality.
     #[arg(long)]
     pub crf: f32,
 
@@ -61,6 +72,10 @@ pub async fn run(
                 downmix_to_stereo,
                 video_only,
                 overwrite_input,
+                verify,
+                verify_decode,
+                verify_duration,
+                fail_fast,
             },
     }: Args,
     probe: Arc<Ffprobe>,
@@ -76,20 +91,31 @@ pub async fn run(
          Pass in `--overwrite-input` to allow this."
     );
 
-    // output is temporary until encoding has completed successfully
-    temporary::add(&output, TempKind::NotKeepable);
-
     if defaulting_output {
         let out = shell_escape::escape(output.display().to_string().into());
         bar.println(style!("Encoding {out}").dim().to_string());
     }
     bar.set_message("encoding, ");
 
-    let mut enc_args = args.to_ffmpeg_args(crf, &probe)?;
+    let mut enc_args = args.to_ffmpeg_args(
+        crf,
+        &probe,
+        output
+            .extension()
+            .and_then(|e| e.to_str())
+            .context("no output extension?")?,
+    )?;
     enc_args.video_only = video_only;
     let has_audio = probe.has_audio;
+    let verify_decode = verify || verify_decode;
+    let verify_duration = verify || verify_duration;
     if let Ok(d) = &probe.duration {
-        bar.set_length(d.as_micros_u64().max(1));
+        let mut len = d.as_micros_u64();
+        if verify_decode {
+            // verify decode is a last part of the bar, expected to be faster than encoding
+            len += len / VERIFY_BAR_DIVISOR;
+        }
+        bar.set_length(len.max(1));
     }
 
     // only downmix if achannels > 3
@@ -104,7 +130,17 @@ pub async fn run(
         output.file_name().and_then(|n| n.to_str()).unwrap_or("")
     );
 
-    let mut enc = ffmpeg::encode(enc_args, &output, has_audio, audio_codec, stereo_downmix)?;
+    let tmp_output = tmp_output_name(&output)?;
+    temporary::add(&tmp_output, TempKind::NotKeepable);
+
+    let mut enc = ffmpeg::encode(
+        enc_args,
+        &tmp_output,
+        has_audio,
+        audio_codec,
+        stereo_downmix,
+        fail_fast,
+    )?;
     let mut logger = ProgressLogger::new(module_path!(), Instant::now());
     let mut stream_sizes = None;
     while let Some(progress) = enc.next().await {
@@ -127,10 +163,41 @@ pub async fn run(
         }
     }
     enc.wait().await?; // ensure process has exited
+
+    // verified before moving into place, so a failed check leaves no output behind
+    if verify_decode {
+        bar.set_message("verifying, ");
+        let encode_len = probe.duration.as_ref().ok().map(|d| d.as_micros_u64());
+        ffmpeg::decode(&tmp_output, |progress| {
+            if let FfmpegOut::Progress { fps, time, .. } = progress {
+                match fps > 0.0 {
+                    true => bar.set_message(format!("verifying {fps} fps, ")),
+                    false => bar.set_message("verifying, "),
+                }
+                if let Some(len) = encode_len {
+                    bar.set_position(len + time.as_micros_u64() / VERIFY_BAR_DIVISOR);
+                }
+            }
+        })
+        .await?;
+    }
+    if verify_duration
+        && let Ok(expected) = &probe.duration
+        // zero means no declared duration, e.g. images & raw streams
+        && !expected.is_zero()
+    {
+        let actual = ffprobe::probe(&tmp_output).duration?;
+        ensure!(
+            expected.abs_diff(actual) <= VERIFY_DURATION_TOLERANCE,
+            "verify: output duration {} does not match input duration {}",
+            humantime::format_duration(floor_ms(actual)),
+            humantime::format_duration(floor_ms(*expected)),
+        );
+    }
     bar.finish();
 
-    // successful encode, so don't delete it!
-    temporary::unadd(&output);
+    std::fs::rename(&tmp_output, &output)?;
+    temporary::unadd(&tmp_output);
 
     // print output info
     let output_size = fs::metadata(&output).await?.len();
@@ -180,4 +247,17 @@ pub fn default_output_name(input: &Path, encoder: &Encoder, is_image: bool) -> P
     let pre = ffmpeg::pre_extension_name(encoder.as_str());
     let ext = default_output_ext(input, encoder, is_image);
     input.with_extension(format!("{pre}.{ext}"))
+}
+
+pub fn tmp_output_name(output: &Path) -> anyhow::Result<PathBuf> {
+    let mut tmp_prefix = OsString::from(".tmp.ab-av1-encoding.");
+    tmp_prefix.push(output.file_name().context("no output file name")?);
+    let mut output = output.to_path_buf();
+    output.set_file_name(tmp_prefix);
+    Ok(output)
+}
+
+/// Drop sub-millisecond parts so durations print readably.
+fn floor_ms(duration: Duration) -> Duration {
+    Duration::from_millis(duration.as_millis().try_into().unwrap_or(u64::MAX))
 }

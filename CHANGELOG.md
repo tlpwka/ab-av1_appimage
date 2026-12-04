@@ -1,3 +1,49 @@
+# v0.12.0
+* Use vmaf v1.0.16 models by default.
+  Fallbacks to retrying with previous v0 model defaults if the newer models are not supported.
+  - new 1080p/general default `vmaf_v1.0.16_3d0h` replaces `vmaf_v0.6.1`.
+  - new 4k default `vmaf_v1.0.16_1d5h_2160` replaces `vmaf_4k_v0.6.1`.
+  - Automatically use "hfr" variant for distorted videos >= 50 fps.
+* Add crf-search & auto-encode `--score-tolerance`, setting a fixed distance-from-min-score
+  tolerance that allows the search to accept a crf before all possibilities have been attempted.
+  - `--score-tolerance=0` would be maximally thorough (even more so than --thorough) producing the 
+    highest valid crf.
+  - Higher values like `--score-tolerance=2` may end the search much faster but perhaps with a 
+    much lower crf.
+
+# v0.11.7
+* Add encode & auto-encode `--verify`, decoding the finished encode & failing on decode errors
+  or a duration mismatch with the input. ffmpeg can otherwise exit successfully having written
+  a result that is damaged or cut short, e.g. from a truncated input. The checks can be enabled
+  separately with `--verify-decode` & `--verify-duration`.
+* Add encode & auto-encode `--fail-fast` to stop the final encode at the first ffmpeg reported
+  error, which catches input decode errors that may leave no trace in the result.
+* Use ffmpeg (instead of SvtAv1EncApp) to find svt-av1 version for caching validity logic.
+* Add auto-scaling support for (plus "hfr" variants)
+  - `--vmaf model=version=vmaf_v1.0.16_3d0h` -> 1080p
+  - `--vmaf model=version=vmaf_v1.0.16_5d0h` -> 1080p
+  - `--vmaf model=version=vmaf_v1.0.16_1d5h_2160` -> 2160p
+  - `--vmaf model=version=vmaf_v1.0.16_3d0h_2160` -> 2160p
+
+# v0.11.6
+* libx265: Default `--enc tag:v=hvc1` for better compatibilty. The ffmpeg default can be explicitly set with `--enc tag:v=hev1`.
+
+# v0.11.5
+* Encode to a temporary file before renaming to the final destination to ensure atomicity and prevent partially encoded files.
+* Fix auto-encode `--keep` function.
+* Add crf-search `--stdout-format json` outputting newline delimited json messages,
+  see [stdout-format-json.md](stdout-format-json.md).
+* Add `type`, `crf` & `from_cache` keys to the sample-encode `--stdout-format json` output.
+* Improve error handling when temp dirs have insufficient permissions.
+
+# v0.11.4
+* Fix "sample x/n ..." log formatting.
+* Fix graceful shutdown of ffmpeg child processes.
+
+# v0.11.3
+* Add sample-encode support for computing both XPSNR **and** VMAF using `--xpsnr --and-vmaf`.
+* Add error & hint when mistakenly using `--vmaf NUMBER` without using `--min-vmaf` arg.
+
 # v0.11.2
 * Add arg `--xpsnr-pix-format` for setting an explicit pixel format to use in XPSNR analysis.
   This can be used to workaround some issues with 10-bit video, by setting `--xpsnr-pix-format yuv420p`.

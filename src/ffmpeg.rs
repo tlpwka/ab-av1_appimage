@@ -2,20 +2,24 @@
 use crate::{
     command::args::PixelFormat,
     float::TerseF32,
-    process::{CommandExt, FfmpegOut, FfmpegOutStream},
+    process::{Chunks, CommandExt, FfmpegOut, FfmpegOutStream, exit_ok_stderr},
     temporary::{self, TempKind},
 };
 use anyhow::Context;
-use log::debug;
+use bstr::ByteSlice;
+use log::{debug, info};
 use std::{
     collections::HashSet,
     fmt::Write,
     hash::{Hash, Hasher},
+    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, LazyLock},
 };
 use tokio::process::Command;
+use tokio_process_stream::{Item, ProcessChunkStream};
+use tokio_stream::StreamExt;
 
 /// Exposed ffmpeg encoding args.
 #[derive(Debug, Clone)]
@@ -33,11 +37,9 @@ pub struct FfmpegEncodeArgs<'a> {
 
 impl FfmpegEncodeArgs<'_> {
     pub fn sample_encode_hash(&self, state: &mut impl Hasher) {
-        static SVT_AV1_V: LazyLock<Vec<u8>> = LazyLock::new(|| {
-            std::process::Command::new("SvtAv1EncApp")
-                .arg("--version")
-                .output()
-                .map(|o| o.stdout)
+        static SVT_AV1_V: LazyLock<String> = LazyLock::new(|| {
+            ffmpeg_svtav1_version()
+                .inspect_err(|e| debug!("read_ffmpeg_svtav1_version: {e}"))
                 .unwrap_or_default()
         });
 
@@ -54,7 +56,6 @@ impl FfmpegEncodeArgs<'_> {
         self.preset.hash(state);
         self.output_args.hash(state);
         self.input_args.hash(state);
-        20250103.hash(state); // introduced -fps_mode passthrough
     }
 }
 
@@ -81,7 +82,7 @@ pub fn encode_sample(
         None => input.with_extension(format!("{pre}.crf{crf_str}.{dest_ext}")),
     };
     let dest_file_name = dest_file_name.file_name().unwrap();
-    let mut dest = temporary::process_dir(temp_dir);
+    let mut dest = temporary::process_dir(temp_dir)?;
     dest.push(dest_file_name);
 
     temporary::add(&dest, TempKind::Keepable);
@@ -130,6 +131,7 @@ pub fn encode(
     has_audio: bool,
     audio_codec: Option<&str>,
     downmix_to_stereo: bool,
+    fail_fast: bool,
 ) -> anyhow::Result<FfmpegOutStream> {
     let oargs: HashSet<_> = output_args.iter().map(|a| a.as_str()).collect();
     let output_ext = output.extension().and_then(|e| e.to_str());
@@ -163,6 +165,7 @@ pub fn encode(
     cmd.kill_on_drop(true)
         .args(input_args.iter().map(|a| &**a))
         .arg("-y")
+        .arg_if(fail_fast, "-xerror")
         .arg2("-i", input)
         .arg2("-map", map)
         .arg2("-c:v", "copy")
@@ -258,4 +261,119 @@ pub fn remove_arg(args: &mut Vec<Arc<String>>, arg: &'static str) {
             true
         }
     });
+}
+
+fn ffmpeg_svtav1_version() -> anyhow::Result<String> {
+    let mut ffmpeg = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "info",
+            "-f",
+            "lavfi",
+            "-i",
+            "color",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "libsvtav1",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    // buffer at least 2x the size of the expected prefix + version
+    // as we'll lose the first half once we start running out of space
+    // Example: "SVT-AV1 Encoder Lib v123.456.678"
+    const BUF_QUARTER_LEN: usize = 64;
+
+    let mut buf = [0; 4 * BUF_QUARTER_LEN];
+    let mut read_up_to = 0;
+    let mut stderr = ffmpeg.stderr.take().context("stderr")?;
+
+    std::thread::spawn(move || _ = ffmpeg.wait());
+
+    loop {
+        let n = stderr.read(&mut buf[read_up_to..])?;
+        anyhow::ensure!(n != 0, "EOF: No version string found");
+
+        read_up_to += n;
+
+        if let Some(idx) = buf[..read_up_to].find_iter("SVT-AV1 Encoder Lib v").next()
+            && let Some(last_byte) = buf[..read_up_to].last()
+            // the last byte should be past of the version bytes
+            && !matches!(*last_byte, b'0'..=b'9' | b'.' | b'v')
+        {
+            let ver: Vec<_> = buf[idx + "SVT-AV1 Encoder Lib v".len()..read_up_to]
+                .iter()
+                .copied()
+                .take_while(|b| matches!(b, b'0'..=b'9' | b'.'))
+                .collect();
+
+            return Ok(String::try_from(ver)?);
+        }
+
+        if read_up_to > 3 * BUF_QUARTER_LEN {
+            buf.rotate_left(2 * BUF_QUARTER_LEN);
+            read_up_to -= 2 * BUF_QUARTER_LEN;
+        }
+    }
+}
+
+/// Decode all video & audio streams of `file`, failing on the first decode error.
+///
+/// ffmpeg can exit successfully having written a damaged or short result, usually
+/// because the input itself is damaged. Neither the exit code nor sample based VMAF
+/// notices this, since the samples may all land on healthy parts of the file.
+///
+/// `on_progress` is called with the decode progress, so callers can keep a progress
+/// bar moving during what is a full pass over the file.
+pub async fn decode(file: &Path, mut on_progress: impl FnMut(FfmpegOut)) -> anyhow::Result<()> {
+    info!(
+        "verifying {}",
+        file.file_name().and_then(|n| n.to_str()).unwrap_or("")
+    );
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.kill_on_drop(true)
+        // Only errors are of interest, `-stats` keeps the progress output that the
+        // "error" log level would otherwise hide.
+        .arg2("-v", "error")
+        .arg("-stats")
+        .arg("-xerror")
+        .arg2("-i", file)
+        // Decode all video & audio streams, not just the ones ffmpeg would select by
+        // default. Subtitles, attachments & data are skipped as the null muxer has no
+        // encoder for them, and the encode copies them through unchanged anyway.
+        .arg2("-map", "0:v?")
+        .arg2("-map", "0:a?")
+        .arg2("-f", "null")
+        .arg("-")
+        .stdin(Stdio::null());
+
+    let cmd_str = cmd.to_cmd_str();
+    debug!("cmd `{cmd_str}`");
+    let mut dec = crate::process::child::AddOnDropChunkStream::from(
+        ProcessChunkStream::try_from(cmd).context("ffmpeg verify")?,
+    );
+
+    let mut chunks = Chunks::default();
+    while let Some(next) = dec.next().await {
+        match next {
+            Item::Stderr(chunk) => {
+                chunks.push(&chunk);
+                if let Some(out) = FfmpegOut::try_parse(chunks.last_line()) {
+                    on_progress(out);
+                }
+            }
+            Item::Stdout(_) => {}
+            Item::Done(code) => exit_ok_stderr("ffmpeg verify", code, &cmd_str, &chunks)?,
+        }
+    }
+
+    Ok(())
 }
